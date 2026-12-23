@@ -1,0 +1,3 @@
+Cluster 0 - High-volume generators (825 records): very high waste (about 2,820 t/day) and low-to-moderate recycling (32%), despite the highest efficiency score (7.6). Priority: expand recycling capacity.
+Cluster 1 - Better performers (11,117 records): moderate waste (188 t/day), highest recycling (46%) and segregation (63%). Priority: sustain current practice and use it as a model.
+Cluster 2 - Needs urgent segregation support (13,261 records): lowest recycling (29%), segregation (49%) and efficiency (4.5), though waste volume is low (92 t/day). Priority: segregation and municipal support.
