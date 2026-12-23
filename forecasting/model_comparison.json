@@ -1,0 +1,31 @@
+{
+  "best_model": "Random Forest",
+  "models": {
+    "Linear Regression": {
+      "MAE": 174.8556,
+      "RMSE": 397.2838,
+      "R2": 0.5647
+    },
+    "Random Forest": {
+      "MAE": 57.024,
+      "RMSE": 191.2593,
+      "R2": 0.8991
+    },
+    "Gradient Boosting": {
+      "MAE": 76.2361,
+      "RMSE": 208.9003,
+      "R2": 0.8796
+    }
+  },
+  "features": [
+    "Year",
+    "Month",
+    "Season",
+    "City_Category",
+    "Waste_Type",
+    "Population_Density",
+    "Urbanization_Rate"
+  ],
+  "target": "Daily_Waste_Generation_Tons",
+  "split": "train 2015-2023, test 2024-2026"
+}
