@@ -1,0 +1,11 @@
+{
+  "Biomedical": "Yellow/red biomedical bags as applicable: sharps in puncture-proof containers, handled only by authorised biomedical waste handlers for incineration/treatment.",
+  "Construction": "Construction & demolition stream: separate concrete, bricks, wood and metal at site and send to a C&D waste processing facility; do not mix with municipal waste.",
+  "E-Waste": "Special collection only: batteries, electronics and cables go to an authorised e-waste collection centre. Never put in household bins or landfill.",
+  "Glass": "Dry recyclable bin: rinse glass bottles/jars, wrap broken glass safely and label it, and send to glass recycling.",
+  "Hazardous": "Hazardous waste stream: chemicals, paints, oils and solvents in sealed labelled containers to an authorised hazardous-waste facility. Never pour into drains or mix with household waste.",
+  "Metal": "Dry recyclable bin: rinse metal cans/containers and send to scrap-metal recycling; keep sharp edges wrapped.",
+  "Organic": "Green bin: food and garden waste. Send for composting or biogas; keep plastic, glass and metal out so the compost stays clean.",
+  "Paper": "Dry recyclable bin: keep paper and cardboard clean and dry; wet or food-soiled paper cannot be recycled and goes with organic waste.",
+  "Plastic": "Dry recyclable bin: rinse and dry plastic, separate by type where possible, and send to plastic recycling. Do not mix with wet/organic waste."
+}

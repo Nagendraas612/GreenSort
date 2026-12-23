@@ -1,0 +1,89 @@
+{
+  "target": "Waste_Type",
+  "classes": [
+    "Biomedical",
+    "Construction",
+    "E-Waste",
+    "Glass",
+    "Hazardous",
+    "Metal",
+    "Organic",
+    "Paper",
+    "Plastic"
+  ],
+  "best_model": "Gradient Boosting",
+  "input_columns_in_exact_order": [
+    "Season",
+    "City_Category",
+    "Population_Density",
+    "Daily_Waste_Generation_Tons",
+    "Recycling_Rate",
+    "Municipal_Efficiency_Score"
+  ],
+  "columns": [
+    {
+      "name": "Season",
+      "type": "categorical",
+      "allowed_values": [
+        "Monsoon",
+        "Summer",
+        "Winter"
+      ],
+      "example": "Winter",
+      "median": null,
+      "min": null,
+      "max": null
+    },
+    {
+      "name": "City_Category",
+      "type": "categorical",
+      "allowed_values": [
+        "Metro",
+        "Tier-1",
+        "Tier-2",
+        "Tier-3"
+      ],
+      "example": "Tier-3",
+      "median": null,
+      "min": null,
+      "max": null
+    },
+    {
+      "name": "Population_Density",
+      "type": "numeric",
+      "allowed_values": null,
+      "example": "2175.5",
+      "median": 5769.6,
+      "min": 612.2,
+      "max": 35197.1
+    },
+    {
+      "name": "Daily_Waste_Generation_Tons",
+      "type": "numeric",
+      "allowed_values": null,
+      "example": "0.91",
+      "median": 54.57,
+      "min": 0.09,
+      "max": 6487.16
+    },
+    {
+      "name": "Recycling_Rate",
+      "type": "numeric",
+      "allowed_values": null,
+      "example": "43.5",
+      "median": 34.5,
+      "min": 2.0,
+      "max": 87.5
+    },
+    {
+      "name": "Municipal_Efficiency_Score",
+      "type": "numeric",
+      "allowed_values": null,
+      "example": "2.9",
+      "median": 5.4,
+      "min": 1.7,
+      "max": 9.4
+    }
+  ],
+  "note": "App form must send a one-row DataFrame with exactly these column names, in this order, to model.predict()."
+}
