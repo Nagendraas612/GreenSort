@@ -16,7 +16,15 @@ Teammates must save the FULL pipeline (preprocessing + model) with joblib,
 trained on a DataFrame with exactly the input columns below.
 Data: cleaned_data.csv next to this file (25,203 records).
 
-Version 4 - facility-first workflow (light theme):
+Version 5 - professional left-sidebar navigation (approved proposal):
+  * Fixed deep-green sidebar lists every feature grouped (Facility /
+    Planning / System), click smooth-scrolls to the section, scrollspy
+    highlights the current feature, items the logged-in role cannot use
+    are hidden, logout is pinned bottom-left under the user/role, and
+    on mobile the sidebar collapses behind a top bar menu button.
+  * Frontend only: all v4 backend, routes, models, DB, photo, upload
+    and login behaviour is unchanged.
+  Version 4 - facility-first workflow (light theme):
   * Facility load intake is the main workflow: structured waste attributes
     (source, weight, composition, moisture, contamination) give an instant
     segregation decision. A photo can be attached to the load record for
@@ -1056,13 +1064,69 @@ td{color:var(--text)}
 .recentload{display:flex;gap:14px;align-items:center;border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:#f4f9f3;margin-top:10px}
 .recentload img{width:64px;height:64px;object-fit:cover;border-radius:10px;border:1px solid var(--line)}
 .honesty{max-width:900px;margin:26px auto 0;background:#fff8e6;border:1px solid #e3cf8f;border-radius:14px;padding:14px 18px;color:#4d3f08;font-size:13.5px;line-height:1.6;text-align:left}
+/* ---- v5 sidebar navigation ---- */
+body{padding-left:264px}
+header,main{max-width:1240px}
+section[id],h2[id],.card[id]{scroll-margin-top:18px}
+.sidebar{position:fixed;left:0;top:0;bottom:0;width:264px;z-index:60;background:linear-gradient(180deg,#07351f,#0a4a29);color:#eaf5ec;display:flex;flex-direction:column;padding:22px 18px 18px;overflow-y:auto;box-shadow:4px 0 18px rgba(7,53,31,.18)}
+.brand{display:flex;gap:12px;align-items:center}
+.brandmark{width:42px;height:42px;border-radius:12px;background:#128a43;display:flex;align-items:center;justify-content:center;font-size:22px;flex:none}
+.brand b{font-size:22px;letter-spacing:-.5px;display:block;line-height:1.1}
+.brand small{color:#b9d8c0;font-size:11.5px;line-height:1.35;display:block}
+.rolebox{margin:20px 0 6px;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.06);border-radius:12px;padding:10px 14px}
+.rolebox small{display:block;color:#9fc7aa;font-size:10.5px;letter-spacing:1.4px;text-transform:uppercase}
+.rolebox b{font-size:15px;text-transform:capitalize}
+.navgroup{margin:18px 4px 7px;color:#8fb99b;font-size:11px;font-weight:700;letter-spacing:1.6px;text-transform:uppercase}
+.navitem{display:flex;align-items:center;gap:11px;padding:10px 12px;margin:2px 0;border-radius:11px;color:#eaf5ec;text-decoration:none;font-size:14.5px;font-weight:600;cursor:pointer}
+.navitem:hover{background:rgba(255,255,255,.10)}
+.navitem.active{background:#ffffff;color:#0a3d22;box-shadow:0 2px 8px rgba(0,0,0,.18)}
+.navitem .ic{width:20px;text-align:center;flex:none;font-size:15px}
+.navitem .tag{margin-left:auto;font-size:10.5px;font-weight:800;background:rgba(255,255,255,.16);color:#cdeeda;padding:2px 8px;border-radius:999px}
+.navitem.active .tag{background:#dff2e2;color:#0f7a3c}
+.sidebar-foot{margin-top:auto;padding-top:16px;border-top:1px solid rgba(255,255,255,.18)}
+.sidebar-user{display:flex;gap:10px;align-items:center;margin-bottom:12px}
+.avatar{width:38px;height:38px;border-radius:50%;background:#e8a33d;color:#3a2703;font-weight:800;display:flex;align-items:center;justify-content:center;flex:none;font-size:14px}
+.sidebar-user .who{font-size:13.5px;line-height:1.35;color:#cdeeda}
+.sidebar-user .who b{color:#ffffff}
+.sidelogout{display:flex;align-items:center;justify-content:center;gap:8px;border:1px solid rgba(255,255,255,.45);border-radius:11px;padding:11px;color:#ffffff;text-decoration:none;font-weight:700;font-size:14.5px}
+.sidelogout:hover{background:rgba(255,255,255,.12)}
+.mobilebar{display:none}
+@media(max-width:900px){
+ body{padding-left:0;padding-top:56px}
+ .sidebar{transform:translateX(-105%);transition:transform .25s ease;width:262px}
+ .sidebar.open{transform:translateX(0)}
+ .mobilebar{display:flex;position:fixed;top:0;left:0;right:0;height:56px;z-index:55;background:#07351f;color:#ffffff;align-items:center;gap:12px;padding:0 16px}
+ .mobilebar b{font-size:18px}
+ .menubtn{width:auto;margin:0;padding:7px 13px;background:rgba(255,255,255,.14);border-radius:9px;font-size:17px}
+}
 @media(max-width:640px){header,main{padding-left:18px;padding-right:18px}h1{font-size:34px}}
 </style></head><body>
+<div class="mobilebar"><button class="menubtn" id="menuBtn" type="button" aria-label="Open feature menu">&#9776;</button><b>GreenSort</b><span style="color:#b9d8c0;font-size:13px">All features in the menu</span></div>
+<aside class="sidebar" id="sidebar">
+<div class="brand"><span class="brandmark">&#127807;</span><span><b>GreenSort</b><small>Intelligent waste<br>management</small></span></div>
+<div class="rolebox"><small>Signed in as</small><b>{% if user_role == "planner" %}City Planner{% elif user_role == "staff" %}Collection Staff{% else %}Admin{% endif %}</b></div>
+<nav id="sideNav">
+<div class="navgroup">Facility</div>
+<a class="navitem active" data-target="intakeSection"><span class="ic">&#128666;</span>Facility Intake<span class="tag">LIVE</span></a>
+<a class="navitem" data-target="batchLoads"><span class="ic">&#11015;</span>Batch Loads</a>
+<a class="navitem" data-target="facilityInsights"><span class="ic">&#128202;</span>Facility Today</a>
+<div class="navgroup">Planning</div>
+{% if user_role != "staff" %}<a class="navitem" data-target="uploadSection"><span class="ic">&#128196;</span>City Report Upload</a>
+<a class="navitem" data-target="cardForecast"><span class="ic">&#128200;</span>Forecast<span class="tag">R&sup2; 0.90</span></a>{% endif %}
+{% if user_role != "planner" %}<a class="navitem" data-target="cardClassify"><span class="ic">&#9851;</span>Classification<span class="tag">87.4%</span></a>{% endif %}
+{% if user_role != "staff" %}<a class="navitem" data-target="cardCluster"><span class="ic">&#127961;</span>City Groups<span class="tag">k = 3</span></a>{% endif %}
+<div class="navgroup">System</div>
+<a class="navitem" data-target="historySection"><span class="ic">&#128339;</span>History</a>
+{% if user_role == "admin" %}<a class="navitem" data-target="adminSection"><span class="ic">&#128101;</span>Users<span class="tag">ADMIN</span></a>{% endif %}
+</nav>
+<div class="sidebar-foot">
+<div class="sidebar-user"><span class="avatar" id="avatarInitials">GS</span><span class="who" id="userChip">Logged in as <b>{{ user_name }}</b> &middot; {{ user_role }}</span></div>
+<a class="sidelogout" href="/logout">&#10140; Log out</a>
+</div>
+</aside>
 <header><div><h1>Green<span>Sort</span></h1>
 <div class="sub">GreenSort helps a municipal waste facility segregate mixed loads correctly: enter a load's structured attributes for an instant segregation decision, then use forecasting and city-group insights to plan collection and cut landfill waste.</div></div>
-<div class="userbar"><span class="badge" id="records">Loading data...</span>
-<span class="userchip" id="userChip">Logged in as <b>{{ user_name }}</b> · {{ user_role }}</span>
-<a class="logout" href="/logout">Log out</a></div></header>
+<div class="userbar"><span class="badge" id="records">Loading data...</span></div></header>
 <main>
 <div class="howto"><b>How to use:</b>
 <span class="step"><i>1</i> A load arrives — enter its attributes below</span>
@@ -1104,7 +1168,7 @@ td{color:var(--text)}
 </form>
 <div class="result" id="loadResult">The predicted category, correct stream and action will appear here.</div>
 
-<h2 style="margin-top:28px;font-size:20px">Many loads at once? Upload the intake sheet</h2>
+<h2 id="batchLoads" style="margin-top:28px;font-size:20px">Many loads at once? Upload the intake sheet</h2>
 <p class="why">Export the day's load register as CSV and get a decision for every load, with a summary and downloadable results.</p>
 <div class="uploadbtns">
 <a class="btn ghost" href="/api/loads/template">Download loads template</a>
@@ -1233,7 +1297,7 @@ td{color:var(--text)}
 </div></div>
 </section>
 
-<h2 class="sectiontitle">Recent report uploads</h2>
+<h2 class="sectiontitle" id="historySection">Recent report uploads</h2>
 <p class="sectionsub" id="historySub">Saved automatically in the database every time a report is analysed.</p>
 <section class="card" style="margin-top:16px"><div id="historyList">Loading history...</div></section>
 
@@ -1272,7 +1336,8 @@ async function init(){
   const r=await fetch("/api/me");
   if(!r.ok){window.location="/login";return;}
   const me=await r.json(); currentRole=me.role;
-  $("userChip").innerHTML=`Logged in as <b>${esc(me.name)}</b> · ${esc(me.role)}`;
+  $("userChip").innerHTML=`<b>${esc(me.name)}</b><br>${esc({planner:"City Planner",staff:"Collection Staff",admin:"Admin"}[me.role]||me.role)}`;
+  $("avatarInitials").textContent=me.name.split(" ").map(w=>w[0]).join("").slice(0,2).toUpperCase();
   applyRole(me.role);
   if(me.role!=="staff")loadSummary(); else $("records").textContent="Facility intake dashboard";
   loadHistory();
@@ -1461,6 +1526,22 @@ async function loadFacility(){
  }catch(e){}
 }
 init();loadFacility();
+/* v5 sidebar: smooth-scroll, scrollspy active highlight, mobile toggle */
+(function(){
+ const items=[...document.querySelectorAll(".navitem")];
+ const setActive=id=>items.forEach(a=>a.classList.toggle("active",a.dataset.target===id));
+ items.forEach(a=>a.addEventListener("click",()=>{
+  const el=$(a.dataset.target); if(!el)return;
+  setActive(a.dataset.target);
+  el.scrollIntoView({behavior:"smooth",block:"start"});
+  $("sidebar").classList.remove("open");
+ }));
+ const spy=new IntersectionObserver(es=>{
+  es.forEach(e=>{if(e.isIntersecting)setActive(e.target.id);});
+ },{rootMargin:"-25% 0px -65% 0px"});
+ items.forEach(a=>{const el=$(a.dataset.target);if(el)spy.observe(el);});
+ $("menuBtn").addEventListener("click",()=>$("sidebar").classList.toggle("open"));
+})();
 async function post(url,body,el,fmt){el.textContent="Working on it...";
  try{const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
  const d=await r.json();el.innerHTML=d.error?d.error:fmt(d);}catch(e){el.textContent="Something went wrong — is the app still running?";}}
