@@ -16,7 +16,13 @@ Teammates must save the FULL pipeline (preprocessing + model) with joblib,
 trained on a DataFrame with exactly the input columns below.
 Data: cleaned_data.csv next to this file (25,203 records).
 
-Version 3 - real municipal workflow:
+Version 4 - facility-first workflow (light theme):
+  * Facility load intake is the main workflow: structured waste attributes
+    (source, weight, composition, moisture, contamination) give an instant
+    segregation decision. A photo can be attached to the load record for
+    audit only - the booklet (Member 2 + dataset section) says structured
+    records and 'Do not use image datasets', so no image-AI claim is made.
+  * Version 3 base:
   * Login with separate demo accounts (planner / collection staff / admin),
     each seeing a dashboard for their job. Passwords are hashed in a small
     SQLite database (greensort.db, created automatically on first run).
@@ -31,18 +37,21 @@ import io
 import json
 import os
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from functools import wraps
 
 import pandas as pd
 from flask import (Flask, Response, jsonify, redirect, render_template_string,
-                   request, session, url_for)
+                   request, send_from_directory, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__)
 # Session signing key: set GREENSORT_SECRET in production; dev fallback for demo.
 app.secret_key = os.environ.get("GREENSORT_SECRET", "greensort-dev-secret-change-me")
+app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # hard cap; photos checked at 5 MB below
 
 FORECAST_INPUTS = ["Year", "Month", "Season", "City_Category",
                    "Waste_Type", "Population_Density", "Urbanization_Rate"]
@@ -114,6 +123,12 @@ def init_db():
             user_id INTEGER NOT NULL, filename TEXT NOT NULL,
             rows INTEGER NOT NULL, summary_json TEXT NOT NULL,
             created_at TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS loads(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL, area TEXT, source TEXT, vehicle_id TEXT,
+            weight_kg REAL, composition_json TEXT, moisture TEXT,
+            contamination REAL, hazardous INTEGER, photo_filename TEXT,
+            decision_json TEXT, created_at TEXT NOT NULL)""")
         count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if count == 0:
             for email, name, role, password in DEMO_USERS:
@@ -364,25 +379,412 @@ def cluster():
     return jsonify({"cluster": int(pred)})
 
 
+# ---------------------------------------------------------------------------
+# Facility load intake (Member 4 main workflow)
+# A load arrives at the facility. The operator enters structured attributes
+# (source, weight, composition %, moisture, contamination). The segregation
+# decision below is transparent rule logic - NOT a machine-learning model -
+# so every decision can be explained to staff and judges. The ML models
+# (forecast / classification / clustering) remain the planning layer.
+# Photo upload: attached to the load record for audit only. The booklet's
+# Member 2 task and dataset section say structured records and "Do not use
+# image datasets", so GreenSort makes no image-classification claim.
+# ---------------------------------------------------------------------------
+UPLOAD_DIR = os.path.join(BASE, "uploads")
+PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+MAX_PHOTO_BYTES = 5 * 1024 * 1024
+COMPOSITION_CATEGORIES = ["Organic", "Plastic", "Paper", "Glass", "Metal", "Other"]
+LOAD_SOURCES = ["Household", "Commercial", "Institutional", "Industrial"]
+LOAD_COLUMNS = ["Area", "Source", "Vehicle_ID", "Weight_KG"] + COMPOSITION_CATEGORIES + \
+               ["Moisture", "Contamination", "Hazardous"]
+# Where each dominant category should go at the facility.
+CATEGORY_ROUTES = {
+    "Organic": ("Composting / biogas stream",
+                "Send to composting. Keep plastic and glass out - they ruin compost."),
+    "Plastic": ("Plastic recycling stream",
+                "Send to plastic sorting and recycling. Rinse heavily soiled plastic first."),
+    "Paper": ("Paper recycling stream",
+              "Keep dry and send to paper recycling. Wet or soiled paper goes to general waste."),
+    "Glass": ("Glass recycling stream",
+              "Send to glass collection. Wrap broken glass so staff are not cut."),
+    "Metal": ("Metal / scrap recycling stream",
+              "Send to metal scrap collection for recycling."),
+    "Other": ("Mixed-waste sorting line",
+              "Send to the sorting line to pull out anything recyclable before landfill."),
+}
+MOISTURE_PENALTY = {"Low": 0.0, "Medium": 0.10, "High": 0.25}
+
+
+def decide_load(area, source, vehicle_id, weight_kg, composition, moisture,
+                contamination, hazardous):
+    """Transparent segregation decision for one incoming load.
+
+    composition: dict category -> percent. Values are normalised to 100%
+    (with a note) when the total is close; far-off totals are rejected.
+    Recycling potential formula (shown for viva):
+        recyclable share = Plastic+Paper+Glass+Metal + 0.8*Organic
+        adjusted = share * (1 - contamination/100) * (1 - moisture penalty)
+    Landfill risk score = contamination + 0.5*(100 - purity)
+                          + 40*moisture penalty   (Low <25, Medium <50, else High)
+    """
+    notes = []
+    total = sum(composition.values())
+    if total <= 0:
+        raise ValueError("Please enter the composition percentages - they are all zero.")
+    if total < 70 or total > 130:
+        raise ValueError(
+            f"Composition adds up to {total:.0f}%. It should be close to 100%. "
+            "Please check the percentages and try again.")
+    if abs(total - 100) > 1:
+        composition = {k: v * 100.0 / total for k, v in composition.items()}
+        notes.append(f"Composition added up to {total:.0f}%, so it was scaled to 100%.")
+    ranked = sorted(composition.items(), key=lambda kv: -kv[1])
+    dominant, purity = ranked[0]
+    second, second_pct = ranked[1] if len(ranked) > 1 else ("", 0.0)
+    moisture_key = str(moisture or "Medium").strip().title()
+    if moisture_key not in MOISTURE_PENALTY:
+        # Accept a numeric moisture % too: <20 Low, <45 Medium, else High.
+        try:
+            m = float(moisture)
+            moisture_key = "Low" if m < 20 else ("Medium" if m < 45 else "High")
+        except (TypeError, ValueError):
+            moisture_key = "Medium"
+    penalty = MOISTURE_PENALTY[moisture_key]
+    contamination = max(0.0, min(100.0, float(contamination or 0)))
+    recyclable_share = (composition.get("Plastic", 0) + composition.get("Paper", 0)
+                        + composition.get("Glass", 0) + composition.get("Metal", 0)
+                        + 0.8 * composition.get("Organic", 0))
+    recycling_potential = round(
+        recyclable_share * (1 - contamination / 100.0) * (1 - penalty), 1)
+    risk_score = contamination + 0.5 * (100 - purity) + 40 * penalty
+    landfill_risk = "Low" if risk_score < 25 else ("Medium" if risk_score < 50 else "High")
+
+    if hazardous:
+        # Safety override: hazardous/biomedical presence beats composition.
+        category, route = "Hazardous / biomedical", "Authorised hazardous-waste pickup"
+        action = ("STOP - hazardous or biomedical waste is present. Do not sort by hand. "
+                  "Seal the load and call the authorised hazardous-waste pickup.")
+        recycling_potential, landfill_risk = 0.0, "High"
+    elif contamination >= 40:
+        category = dominant
+        route = "Re-sorting bay"
+        action = (f"Contamination is high ({contamination:.0f}%). Send this load to the "
+                  "re-sorting bay first - sorting it now protects recycling quality "
+                  "and keeps recyclable material out of landfill.")
+    elif purity >= 60:
+        category = dominant
+        route, guidance = CATEGORY_ROUTES[dominant]
+        action = f"Mostly {dominant.lower()} waste ({purity:.0f}%). {guidance}"
+    elif purity >= 40:
+        category = dominant
+        route, guidance = CATEGORY_ROUTES[dominant]
+        action = (f"Mainly {dominant.lower()} ({purity:.0f}%) with {second.lower()} "
+                  f"({second_pct:.0f}%) mixed in. Quick hand-sort to remove the "
+                  f"{second.lower()}, then: {guidance}")
+    else:
+        category = "Mixed waste"
+        route = "Mixed-waste sorting line"
+        action = ("No single type dominates - this is mixed waste. Send it to the "
+                  "sorting line so recyclable material is recovered before landfill. "
+                  "Flag the collection area for better segregation at source.")
+    return {
+        "category": category, "dominant_category": dominant,
+        "second_category": second, "purity_percent": round(purity, 1),
+        "route": route, "action": action,
+        "recycling_potential_percent": recycling_potential,
+        "estimated_recyclable_kg": round(weight_kg * recycling_potential / 100.0, 1),
+        "landfill_risk": landfill_risk, "moisture_level": moisture_key,
+        "composition_normalised": {k: round(v, 1) for k, v in composition.items()},
+        "notes": notes,
+    }
+
+
+def save_load(user_id, area, source, vehicle_id, weight_kg, composition,
+              moisture, contamination, hazardous, photo_filename, decision):
+    """Save one facility load. Fail-safe: returns None instead of raising."""
+    try:
+        conn = db()
+        try:
+            cur = conn.execute(
+                "INSERT INTO loads(user_id,area,source,vehicle_id,weight_kg,"
+                "composition_json,moisture,contamination,hazardous,photo_filename,"
+                "decision_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (user_id, area, source, vehicle_id, weight_kg,
+                 json.dumps(composition), str(moisture), contamination,
+                 1 if hazardous else 0, photo_filename, json.dumps(decision),
+                 datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            conn.commit()
+            return cur.lastrowid
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+def parse_load_form(form):
+    """Read + validate single-load fields from a form. Raises ValueError
+    with a plain-English message on bad input."""
+    area = (form.get("area") or "").strip()
+    source = (form.get("source") or "Household").strip()
+    if source not in LOAD_SOURCES:
+        source = "Household"
+    vehicle_id = (form.get("vehicle_id") or "").strip()
+    try:
+        weight = float(form.get("weight_kg") or 0)
+    except ValueError:
+        raise ValueError("Weight must be a number in kilograms.")
+    if weight <= 0:
+        raise ValueError("Please enter the load weight in kilograms (more than 0).")
+    composition = {}
+    for cat in COMPOSITION_CATEGORIES:
+        try:
+            composition[cat] = max(0.0, float(form.get("comp_" + cat) or 0))
+        except ValueError:
+            raise ValueError(f"{cat} percentage must be a number.")
+    moisture = (form.get("moisture") or "Medium").strip()
+    try:
+        contamination = float(form.get("contamination") or 0)
+    except ValueError:
+        raise ValueError("Contamination must be a number between 0 and 100.")
+    hazardous = (form.get("hazardous") or "").lower() in ("on", "true", "1", "yes")
+    return area, source, vehicle_id, weight, composition, moisture, contamination, hazardous
+
+
+@app.route("/api/loads", methods=["POST"])
+@login_required
+def create_load():
+    try:
+        (area, source, vehicle_id, weight, composition, moisture,
+         contamination, hazardous) = parse_load_form(request.form)
+        decision = decide_load(area, source, vehicle_id, weight, composition,
+                               moisture, contamination, hazardous)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    photo_filename = None
+    photo = request.files.get("photo")
+    if photo is not None and photo.filename:
+        ext = os.path.splitext(photo.filename)[1].lower()
+        if ext not in PHOTO_EXTENSIONS:
+            return jsonify({"error": "Photo must be an image file "
+                            "(JPG, PNG, GIF or WebP)."}), 400
+        data_bytes = photo.read()
+        if len(data_bytes) > MAX_PHOTO_BYTES:
+            return jsonify({"error": "Photo is larger than 5 MB. "
+                            "Please attach a smaller photo."}), 400
+        try:
+            os.makedirs(UPLOAD_DIR, exist_ok=True)
+            photo_filename = (uuid.uuid4().hex[:12] + "_"
+                              + secure_filename(photo.filename))
+            with open(os.path.join(UPLOAD_DIR, photo_filename), "wb") as fh:
+                fh.write(data_bytes)
+        except Exception:
+            photo_filename = None
+            decision["notes"].append("Photo could not be saved on this computer.")
+    load_id = save_load(current_user()["id"], area, source, vehicle_id, weight,
+                        decision["composition_normalised"], decision["moisture_level"],
+                        contamination, hazardous, photo_filename, decision)
+    return jsonify({"load_id": load_id, "area": area, "source": source,
+                    "vehicle_id": vehicle_id, "weight_kg": weight,
+                    "photo_url": ("/uploads/" + photo_filename) if photo_filename else None,
+                    "decision": decision})
+
+
+@app.route("/uploads/<filename>")
+@login_required
+def uploaded_photo(filename):
+    return send_from_directory(UPLOAD_DIR, secure_filename(filename))
+
+
+@app.route("/api/loads/summary")
+@login_required
+def loads_summary():
+    """Facility dashboard numbers + recent loads, from the database."""
+    try:
+        conn = db()
+        try:
+            rows = conn.execute(
+                "SELECT l.*, u.name AS user_name FROM loads l"
+                " JOIN users u ON u.id=l.user_id ORDER BY l.id DESC LIMIT 200").fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        rows = []
+    loads, category_counts = [], {}
+    total_weight = recyclable_kg = 0.0
+    high_risk = hazardous_count = 0
+    for r in rows:
+        try:
+            decision = json.loads(r["decision_json"] or "{}")
+        except Exception:
+            decision = {}
+        total_weight += r["weight_kg"] or 0
+        recyclable_kg += decision.get("estimated_recyclable_kg", 0) or 0
+        if decision.get("landfill_risk") == "High":
+            high_risk += 1
+        if r["hazardous"]:
+            hazardous_count += 1
+        cat = decision.get("category", "Unknown")
+        category_counts[cat] = category_counts.get(cat, 0) + 1
+        if len(loads) < 10:
+            loads.append({
+                "id": r["id"], "area": r["area"], "source": r["source"],
+                "vehicle_id": r["vehicle_id"], "weight_kg": r["weight_kg"],
+                "category": cat, "route": decision.get("route", ""),
+                "landfill_risk": decision.get("landfill_risk", ""),
+                "recycling_potential_percent":
+                    decision.get("recycling_potential_percent"),
+                "photo_url": ("/uploads/" + r["photo_filename"])
+                             if r["photo_filename"] else None,
+                "user_name": r["user_name"], "created_at": r["created_at"]})
+    return jsonify({
+        "loads_count": len(rows), "total_weight_kg": round(total_weight, 1),
+        "estimated_recyclable_kg": round(recyclable_kg, 1),
+        "high_landfill_risk_count": high_risk,
+        "hazardous_count": hazardous_count,
+        "category_counts": dict(sorted(category_counts.items(),
+                                       key=lambda kv: -kv[1])),
+        "recent_loads": loads})
+
+
+@app.route("/api/loads/template")
+@login_required
+def loads_template():
+    examples = [
+        ["Ward 12", "Household", "KA-09-1234", 850, 62, 14, 10, 4, 3, 7, "Medium", 12, "No"],
+        ["Market Road", "Commercial", "KA-09-5678", 1200, 35, 28, 18, 6, 5, 8, "Low", 20, "No"],
+    ]
+    buf = io.StringIO()
+    buf.write(",".join(LOAD_COLUMNS) + "\n")
+    for row in examples:
+        buf.write(",".join(str(v) for v in row) + "\n")
+    return Response(buf.getvalue(), mimetype="text/csv", headers={
+        "Content-Disposition": "attachment; filename=greensort_loads_template.csv"})
+
+
+def process_loads(df, filename, user):
+    """Batch facility loads from a CSV. Same decision logic per row."""
+    if df is None or len(df) == 0:
+        return None, "The file has no data rows. Please check it and try again."
+    if len(df) > MAX_REPORT_ROWS:
+        return None, f"This file has {len(df):,} rows. Please upload at most {MAX_REPORT_ROWS:,}."
+    df = df.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+    missing = [c for c in ["Weight_KG"] + COMPOSITION_CATEGORIES if c not in df.columns]
+    if missing:
+        return None, ("This loads file is missing columns: " + ", ".join(missing) +
+                      ". Download the loads template and match its columns.")
+    results, errors = [], []
+    for idx, row in df.iterrows():
+        try:
+            composition = {c: max(0.0, float(row.get(c) or 0))
+                           for c in COMPOSITION_CATEGORIES}
+            weight = float(row.get("Weight_KG") or 0)
+            if weight <= 0:
+                raise ValueError("weight must be more than 0")
+            hazardous = str(row.get("Hazardous", "")).strip().lower() in \
+                ("yes", "true", "1", "y")
+            decision = decide_load(
+                str(row.get("Area", "")), str(row.get("Source", "Household")),
+                str(row.get("Vehicle_ID", "")), weight, composition,
+                row.get("Moisture", "Medium"),
+                float(row.get("Contamination") or 0), hazardous)
+        except (ValueError, TypeError) as e:
+            errors.append(f"Row {idx + 2}: {e}")
+            continue
+        save_load(user["id"], str(row.get("Area", "")),
+                  str(row.get("Source", "Household")),
+                  str(row.get("Vehicle_ID", "")), weight,
+                  decision["composition_normalised"], decision["moisture_level"],
+                  float(row.get("Contamination") or 0), hazardous, None, decision)
+        out = {c: row.get(c) for c in LOAD_COLUMNS if c in df.columns}
+        out.update({"Predicted_Category": decision["category"],
+                    "Purity_Percent": decision["purity_percent"],
+                    "Route": decision["route"], "Action": decision["action"],
+                    "Recycling_Potential_Percent":
+                        decision["recycling_potential_percent"],
+                    "Estimated_Recyclable_KG": decision["estimated_recyclable_kg"],
+                    "Landfill_Risk": decision["landfill_risk"]})
+        results.append(out)
+    if not results:
+        return None, ("No load could be processed. " + "; ".join(errors[:3]) +
+                      " Please download the loads template and check the values.")
+    cats = {}
+    for r in results:
+        cats[r["Predicted_Category"]] = cats.get(r["Predicted_Category"], 0) + 1
+    summary = {
+        "loads_processed": len(results), "rows_with_errors": len(errors),
+        "total_weight_kg": round(sum(float(r["Weight_KG"]) for r in results), 1),
+        "avg_purity_percent": round(
+            sum(r["Purity_Percent"] for r in results) / len(results), 1),
+        "estimated_recyclable_kg": round(
+            sum(r["Estimated_Recyclable_KG"] for r in results), 1),
+        "high_landfill_risk_count":
+            sum(1 for r in results if r["Landfill_Risk"] == "High"),
+        "hazardous_count":
+            sum(1 for r in results
+                if r["Predicted_Category"] == "Hazardous / biomedical"),
+        "category_counts": dict(sorted(cats.items(), key=lambda kv: -kv[1])),
+    }
+    save_batch(user["id"], filename, len(results),
+               {"facility_loads": summary})
+    columns = list(results[0].keys())
+    return {"summary": summary, "errors": errors[:10], "columns": columns,
+            "rows": results, "filename": filename}, None
+
+
+@app.route("/api/loads/batch", methods=["POST"])
+@login_required
+def loads_batch():
+    f = request.files.get("loads")
+    if f is None or not f.filename:
+        return jsonify({"error": "Please choose a loads CSV file first."}), 400
+    if not f.filename.lower().endswith(".csv"):
+        return jsonify({"error": "Please upload loads as a CSV file. "
+                        "Download the loads template if unsure."}), 400
+    try:
+        df = pd.read_csv(io.BytesIO(f.read()))
+    except Exception:
+        return jsonify({"error": "We could not read that file. Please check it "
+                        "is a valid CSV and try again."}), 400
+    payload, error = process_loads(df, f.filename, current_user())
+    if error:
+        return jsonify({"error": error}), 400
+    return jsonify(payload)
+
+
+@app.route("/api/loads/sample", methods=["POST"])
+@login_required
+def loads_sample():
+    path = os.path.join(BASE, "sample_loads.csv")
+    if not os.path.exists(path):
+        return jsonify({"error": "Sample loads file is not on this computer."}), 400
+    payload, error = process_loads(pd.read_csv(path), "sample_loads.csv",
+                                   current_user())
+    if error:
+        return jsonify({"error": error}), 400
+    return jsonify(payload)
+
+
+
 LOGIN_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GreenSort - Log in</title>
 <style>
-:root{--bg:#0a120d;--panel:#111c14;--panel2:#16241a;--line:#223528;--text:#e8f2ea;--muted:#9db4a4;--green:#3ddc84;--lime:#b8e62e}
-*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,system-ui,sans-serif;background:radial-gradient(1000px 500px at 80% -10%,#1d3a24,var(--bg));color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
-.box{width:100%;max-width:460px;background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:20px;padding:30px}
+:root{--bg:#f3f7f1;--panel:#ffffff;--panel2:#eef6ec;--line:#c4d6c2;--text:#12241a;--muted:#43584a;--green:#0f7a3c;--lime:#4c7a00}
+*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,system-ui,sans-serif;background:linear-gradient(180deg,#e7f2e4,var(--bg) 320px);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.box{width:100%;max-width:460px;background:#ffffff;border:1px solid var(--line);border-radius:20px;padding:30px;box-shadow:0 8px 30px rgba(18,60,35,.12)}
 h1{margin:0;font-size:38px;letter-spacing:-1px}h1 span{color:var(--green)}
 .sub{color:var(--muted);line-height:1.55;margin:10px 0 20px}
 label{display:block;font-weight:600;font-size:14px;margin:14px 0 5px}
-input{width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0c1710;color:var(--text);font-size:15px}
-button{margin-top:20px;width:100%;padding:14px;border:0;border-radius:12px;background:linear-gradient(90deg,var(--green),var(--lime));color:#07130b;font-weight:800;font-size:16px;cursor:pointer}
-.error{background:rgba(255,90,90,.12);border:1px solid rgba(255,90,90,.5);color:#ffb3b3;padding:11px 14px;border-radius:10px;font-size:14px;line-height:1.45}
-.demo{margin-top:22px;border:1px dashed var(--line);border-radius:12px;padding:14px 16px;background:#0c1710}
+input{width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:#f4f9f3;color:var(--text);font-size:15px}
+button{margin-top:20px;width:100%;padding:14px;border:0;border-radius:12px;background:linear-gradient(90deg,#0f7a3c,#1d9e4b);color:#ffffff;font-weight:800;font-size:16px;cursor:pointer}
+.error{background:#fdecec;border:1px solid #d98a8a;color:#8f1d1d;padding:11px 14px;border-radius:10px;font-size:14px;line-height:1.45}
+.demo{margin-top:22px;border:1px dashed var(--line);border-radius:12px;padding:14px 16px;background:#f4f9f3}
 .demo b{color:var(--lime);font-size:13px;text-transform:uppercase;letter-spacing:1px}
 .demo p{color:var(--muted);font-size:13px;line-height:1.5;margin:6px 0 10px}
 .demo button{margin:6px 0 0;padding:10px 12px;background:transparent;border:1px solid var(--green);color:var(--green);font-size:14px;text-align:left}
-.demo button:hover{background:rgba(61,220,132,.12)}
+.demo button:hover{background:rgba(15,122,60,.08)}
 footer{color:var(--muted);text-align:center;font-size:12.5px;margin-top:18px;line-height:1.6}
 </style></head><body>
 <div class="box">
@@ -566,50 +968,50 @@ def users():
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GreenSort - Smarter Waste Management for Cities</title>
+<title>GreenSort - Facility Waste Segregation</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <style>
-:root{--bg:#0a120d;--panel:#111c14;--panel2:#16241a;--line:#223528;--text:#e8f2ea;--muted:#9db4a4;--green:#3ddc84;--lime:#b8e62e;--amber:#ffb020}
-*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,system-ui,sans-serif;background:radial-gradient(1000px 500px at 80% -10%,#1d3a24,var(--bg));color:var(--text)}
+:root{--bg:#f3f7f1;--panel:#ffffff;--panel2:#eef6ec;--line:#c4d6c2;--text:#12241a;--muted:#43584a;--green:#0f7a3c;--lime:#4c7a00;--amber:#9a5b00}
+*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,system-ui,sans-serif;background:linear-gradient(180deg,#e7f2e4,var(--bg) 320px);color:var(--text)}
 header{padding:28px 36px 8px;display:flex;justify-content:space-between;align-items:end;flex-wrap:wrap;gap:12px;max-width:1280px;margin:auto}
 h1{margin:0;font-size:42px;letter-spacing:-1px}h1 span{color:var(--green)}
 .sub{color:var(--muted);margin-top:8px;max-width:720px;line-height:1.5;font-size:16px}
 .badge{border:1px solid var(--line);background:var(--panel);padding:8px 14px;border-radius:999px;color:var(--muted);font-size:13px;white-space:nowrap}
 main{padding:18px 36px 40px;max-width:1280px;margin:auto}
-.howto{display:flex;gap:12px;flex-wrap:wrap;background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:14px 18px;margin-bottom:16px;align-items:center}
+.howto{display:flex;gap:12px;flex-wrap:wrap;background:#ffffff;border:1px solid var(--line);border-radius:16px;padding:14px 18px;margin-bottom:16px;align-items:center;box-shadow:0 2px 10px rgba(18,60,35,.06)}
 .howto b{color:var(--green)}
 .step{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px}
-.step i{font-style:normal;background:var(--green);color:#07130b;font-weight:800;width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:13px}
+.step i{font-style:normal;background:var(--green);color:#ffffff;font-weight:800;width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:13px}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}
-.card{background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:18px;padding:20px}
+.card{background:#ffffff;border:1px solid var(--line);border-radius:18px;padding:20px;box-shadow:0 2px 10px rgba(18,60,35,.06)}
 .kpi b{font-size:34px;display:block;margin:4px 0}.kpi small{color:var(--muted);text-transform:uppercase;letter-spacing:1px;font-size:11px}
 .kpi p{color:var(--muted);margin:4px 0 0;font-size:13px;line-height:1.45}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:16px;margin-top:16px}
 h2{margin:0 0 6px;font-size:19px;line-height:1.3}
 .takeaway{color:var(--muted);font-size:13.5px;line-height:1.5;margin:0 0 12px}
 canvas{max-height:260px}
-.toolnum{display:inline-block;background:rgba(61,220,132,.15);color:var(--green);border:1px solid var(--line);font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;margin-bottom:10px}
+.toolnum{display:inline-block;background:rgba(15,122,60,.10);color:var(--green);border:1px solid var(--line);font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;margin-bottom:10px}
 .why{color:var(--muted);font-size:14px;line-height:1.55;margin:0 0 6px}
-.quality{display:block;margin:10px 0 4px;padding:9px 12px;border-radius:10px;background:#0c1710;border:1px solid var(--line);color:var(--lime);font-size:13px;line-height:1.45}
+.quality{display:block;margin:10px 0 4px;padding:9px 12px;border-radius:10px;background:#f4f9f3;border:1px solid var(--line);color:var(--lime);font-size:13px;line-height:1.45}
 .presets{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
 .presets span{color:var(--muted);font-size:13px;align-self:center}
 .preset{width:auto;margin:0;padding:8px 14px;border-radius:999px;background:transparent;border:1px solid var(--green);color:var(--green);font-size:13px;font-weight:600}
-.preset:hover{background:rgba(61,220,132,.12)}
+.preset:hover{background:rgba(15,122,60,.08)}
 label{display:block;color:var(--text);font-size:14px;font-weight:600;margin:14px 0 5px}
 .hint{color:var(--muted);font-size:12.5px;margin-top:4px;line-height:1.4}
-input,select{width:100%;padding:11px 12px;border-radius:10px;border:1px solid var(--line);background:#0c1710;color:var(--text);font-size:15px}
-button{margin-top:18px;width:100%;padding:14px;border:0;border-radius:12px;background:linear-gradient(90deg,var(--green),var(--lime));color:#07130b;font-weight:800;cursor:pointer;font-size:16px}
-.result{margin-top:16px;padding:16px;border-radius:12px;background:#0c1710;border:1px dashed var(--line);min-height:56px;color:var(--muted);line-height:1.55;font-size:14.5px}
+input,select{width:100%;padding:11px 12px;border-radius:10px;border:1px solid var(--line);background:#f4f9f3;color:var(--text);font-size:15px}
+button{margin-top:18px;width:100%;padding:14px;border:0;border-radius:12px;background:linear-gradient(90deg,#0f7a3c,#1d9e4b);color:#ffffff;font-weight:800;cursor:pointer;font-size:16px}
+.result{margin-top:16px;padding:16px;border-radius:12px;background:#f4f9f3;border:1px dashed var(--line);min-height:56px;color:var(--muted);line-height:1.55;font-size:14.5px}
 .result b{color:var(--green);font-size:21px}
 .result .plain{color:var(--text)}
 .status{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
 .pill{padding:7px 12px;border-radius:999px;border:1px solid var(--line);font-size:13px;color:var(--muted)}
-.pill.on{color:#07130b;background:var(--green);border-color:var(--green);font-weight:700}
+.pill.on{color:#ffffff;background:var(--green);border-color:var(--green);font-weight:700}
 .profiles{display:grid;gap:10px;margin-top:16px}
-.profile{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:#0c1710}
+.profile{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:#f4f9f3}
 .profile h3{margin:0 0 4px;font-size:15px}
 .profile p{margin:0;color:var(--muted);font-size:13px;line-height:1.5}
-.profile.hit{border-color:var(--green);box-shadow:0 0 0 1px var(--green) inset}
+.profile.hit{border-color:var(--green);box-shadow:0 0 0 1px var(--green) inset;background:#e9f6e6}
 .profile.hit h3{color:var(--green)}
 .sectiontitle{margin:30px 0 4px;font-size:24px}
 .sectionsub{color:var(--muted);margin:0;line-height:1.5}
@@ -618,7 +1020,7 @@ footer{color:var(--muted);text-align:center;padding:0 20px 30px;font-size:13.5px
 .userchip{border:1px solid var(--line);background:var(--panel);padding:8px 14px;border-radius:999px;font-size:13px;color:var(--text)}
 .userchip b{color:var(--green)}
 .logout{width:auto;margin:0;padding:8px 16px;border-radius:999px;background:transparent;border:1px solid var(--green);color:var(--green);font-size:13px;font-weight:700;text-decoration:none}
-.upload{border:1px solid var(--green);border-radius:18px;padding:22px;background:linear-gradient(160deg,#18301f,var(--panel));margin-bottom:16px}
+.upload{border:1px solid var(--green);border-radius:18px;padding:22px;background:linear-gradient(160deg,#e2f1de,#ffffff);margin-bottom:16px}
 .upload h2{font-size:23px}
 .upload .why{max-width:820px}
 .uploadbtns{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;align-items:center}
@@ -627,39 +1029,111 @@ a.btn.ghost{background:transparent;border:1px solid var(--green);color:var(--gre
 button.ghost{background:transparent;border:1px solid var(--green);color:var(--green)}
 input[type=file]{width:auto;max-width:100%}
 .sumgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-top:16px}
-.sumcard{background:#0c1710;border:1px solid var(--line);border-radius:14px;padding:14px}
+.sumcard{background:#f4f9f3;border:1px solid var(--line);border-radius:14px;padding:14px}
 .sumcard small{color:var(--muted);text-transform:uppercase;letter-spacing:1px;font-size:11px}
 .sumcard b{font-size:26px;display:block;margin:4px 0;color:var(--green)}
 .sumcard p{color:var(--muted);font-size:13px;line-height:1.5;margin:0}
 .tablewrap{overflow:auto;max-height:420px;margin-top:16px;border:1px solid var(--line);border-radius:12px}
 table{border-collapse:collapse;width:100%;font-size:13px;min-width:760px}
 th,td{padding:9px 11px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
-th{background:#0c1710;color:var(--lime);position:sticky;top:0}
+th{background:#f4f9f3;color:var(--lime);position:sticky;top:0}
 td{color:var(--text)}
 .skipped{color:var(--amber);font-size:13.5px;line-height:1.55;margin-top:12px}
-.historyitem{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:#0c1710;margin-top:10px}
+.historyitem{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:#f4f9f3;margin-top:10px}
 .historyitem b{color:var(--green)}
 .historyitem span{color:var(--muted);font-size:13px;line-height:1.55}
 .bigtool label{font-size:16px}.bigtool input,.bigtool select{padding:14px;font-size:17px}
 .bigtool button{padding:17px;font-size:18px}.bigtool .result{font-size:16px}
 .hidden{display:none!important}
+.intake{border:2px solid var(--green);border-radius:18px;padding:22px;background:#ffffff;margin-bottom:16px;box-shadow:0 4px 18px rgba(18,60,35,.10)}
+.intake h2{font-size:24px}
+.formgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px 18px}
+.compgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px 14px}
+.checkrow{display:flex;gap:10px;align-items:center;margin-top:16px;background:#fdecec;border:1px solid #d98a8a;border-radius:12px;padding:12px 14px;font-weight:700;color:#8f1d1d}
+.checkrow input{width:22px;height:22px}
+.thumb{max-width:220px;border-radius:12px;border:1px solid var(--line);display:block;margin-top:10px}
+.risk-high{color:#b3261e!important}.risk-medium{color:#9a5b00!important}.risk-low{color:#0f7a3c!important}
+.recentload{display:flex;gap:14px;align-items:center;border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:#f4f9f3;margin-top:10px}
+.recentload img{width:64px;height:64px;object-fit:cover;border-radius:10px;border:1px solid var(--line)}
+.honesty{max-width:900px;margin:26px auto 0;background:#fff8e6;border:1px solid #e3cf8f;border-radius:14px;padding:14px 18px;color:#4d3f08;font-size:13.5px;line-height:1.6;text-align:left}
 @media(max-width:640px){header,main{padding-left:18px;padding-right:18px}h1{font-size:34px}}
 </style></head><body>
 <header><div><h1>Green<span>Sort</span></h1>
-<div class="sub">GreenSort helps a city handle its waste better: it predicts how much waste is coming, identifies what type of waste it is, and shows how well the city is managing it — learned from real data on 130 Indian cities.</div></div>
+<div class="sub">GreenSort helps a municipal waste facility segregate mixed loads correctly: enter a load's structured attributes for an instant segregation decision, then use forecasting and city-group insights to plan collection and cut landfill waste.</div></div>
 <div class="userbar"><span class="badge" id="records">Loading data...</span>
 <span class="userchip" id="userChip">Logged in as <b>{{ user_name }}</b> · {{ user_role }}</span>
 <a class="logout" href="/logout">Log out</a></div></header>
 <main>
 <div class="howto"><b>How to use:</b>
-<span class="step"><i>1</i> Upload your municipal report below</span>
-<span class="step"><i>2</i> GreenSort reads every row and runs the models</span>
-<span class="step"><i>3</i> Read the summary, download the results</span></div>
+<span class="step"><i>1</i> A load arrives — enter its attributes below</span>
+<span class="step"><i>2</i> Get the segregation decision and route</span>
+<span class="step"><i>3</i> Send it to the right stream, not landfill</span></div>
 
 
+
+<section class="intake" id="intakeSection">
+<span class="toolnum">Main workflow · Facility load intake</span>
+<h2>A waste load arrived? Decide where it goes.</h2>
+<p class="why">Incorrect segregation reduces recycling and sends recyclable material to landfill. Enter the load's structured attributes — source, weight, composition, moisture, contamination — and GreenSort gives the predicted category, the correct stream, and the action to take. You may attach a photo of the load for the audit record.</p>
+<form id="loadForm">
+<div class="formgrid">
+<div><label>Collection area / ward</label><input id="lArea" type="text" placeholder="e.g. Ward 12" value="Ward 12"></div>
+<div><label>Source</label><select id="lSource"><option>Household</option><option>Commercial</option><option>Institutional</option><option>Industrial</option></select></div>
+<div><label>Vehicle / load ID (optional)</label><input id="lVehicle" type="text" placeholder="e.g. KA-09-1234"></div>
+<div><label>Weight (kg)</label><input id="lWeight" type="number" step="0.1" min="0" value="850"></div>
+<div><label>Moisture</label><select id="lMoisture"><option>Low</option><option selected>Medium</option><option>High</option></select>
+<div class="hint">Wet waste is heavier and harder to recycle. High moisture lowers recycling potential.</div></div>
+<div><label>Contamination (%)</label><input id="lContamination" type="number" step="0.1" min="0" max="100" value="12">
+<div class="hint">Share that does not belong (mixed-in wrong material). Above 40% the load must be re-sorted first.</div></div>
+</div>
+<label style="margin-top:18px">Composition of this load (%) — what is it made of?</label>
+<div class="compgrid">
+<div><label>Organic</label><input class="compInput" id="compOrganic" type="number" step="0.1" min="0" max="100" value="62"></div>
+<div><label>Plastic</label><input class="compInput" id="compPlastic" type="number" step="0.1" min="0" max="100" value="14"></div>
+<div><label>Paper</label><input class="compInput" id="compPaper" type="number" step="0.1" min="0" max="100" value="10"></div>
+<div><label>Glass</label><input class="compInput" id="compGlass" type="number" step="0.1" min="0" max="100" value="4"></div>
+<div><label>Metal</label><input class="compInput" id="compMetal" type="number" step="0.1" min="0" max="100" value="3"></div>
+<div><label>Other</label><input class="compInput" id="compOther" type="number" step="0.1" min="0" max="100" value="7"></div>
+</div>
+<div class="hint" id="compSum">Total: 100%. It should be close to 100%.</div>
+<div class="checkrow"><input type="checkbox" id="lHazardous"><span>Hazardous / biomedical waste present in this load</span></div>
+<label>Photo of the load (optional, for audit record)</label>
+<input type="file" id="lPhoto" accept="image/*">
+<div class="hint">The photo is attached to the load record. The segregation decision comes from the structured attributes above — see the note at the bottom of this page.</div>
+<button type="submit">Get segregation decision</button>
+</form>
+<div class="result" id="loadResult">The predicted category, correct stream and action will appear here.</div>
+
+<h2 style="margin-top:28px;font-size:20px">Many loads at once? Upload the intake sheet</h2>
+<p class="why">Export the day's load register as CSV and get a decision for every load, with a summary and downloadable results.</p>
+<div class="uploadbtns">
+<a class="btn ghost" href="/api/loads/template">Download loads template</a>
+<button class="ghost" type="button" onclick="trySampleLoads()">Try sample loads</button>
+<input type="file" id="loadsFile" accept=".csv">
+<button type="button" onclick="uploadLoads()">Upload loads and decide</button>
+</div>
+<div class="result" id="loadsStatus">Batch summary will appear here. New here? Tap “Try sample loads”.</div>
+<div class="sumgrid" id="loadsSummary"></div>
+<div class="uploadbtns"><button class="ghost hidden" type="button" id="downloadLoadsBtn" onclick="downloadLoadsResults()">Download load decisions CSV</button></div>
+<div class="tablewrap hidden" id="loadsTableWrap"><table id="loadsTable"></table></div>
+</section>
+
+<section class="card" id="facilityInsights" style="margin-bottom:16px">
+<h2>Facility today — segregation at a glance</h2>
+<p class="takeaway">Every load decided above is saved in the database. These numbers show whether segregation is improving recycling and keeping material out of landfill.</p>
+<div class="sumgrid" id="facilitySummary"><div class="sumcard"><small>Loads decided</small><b id="facLoads">-</b><p>Loads processed through intake.</p></div>
+<div class="sumcard"><small>Total weight</small><b id="facWeight">-</b><p>Kilograms received at the facility.</p></div>
+<div class="sumcard"><small>Estimated recyclable</small><b id="facRecyclable">-</b><p>Kilograms that can be recycled or composted instead of landfilled.</p></div>
+<div class="sumcard"><small>High landfill risk</small><b id="facRisk">-</b><p>Loads likely to end in landfill without re-sorting.</p></div></div>
+<div class="grid"><div><h2 style="margin-top:16px">Loads by predicted category</h2><canvas id="cLoadCats"></canvas></div>
+<div><h2 style="margin-top:16px">Recent loads</h2><div id="recentLoads">No loads yet — decide the first load above, or try the sample loads.</div></div></div>
+</section>
+
+<h2 class="sectiontitle" id="planningTitle">Collection demand and area insights</h2>
+<p class="sectionsub" id="planningSub">Planning layer for officers: upload city reports, forecast waste quantities and collection demand, and group waste streams and collection areas for targeted segregation.</p>
 <section class="upload" id="uploadSection">
-<span class="toolnum">Main workflow · Report upload</span>
-<h2>Upload a municipal report, get decisions for every row</h2>
+<span class="toolnum">Planning · City report upload</span>
+<h2>Upload a city report, get forecasts for every row</h2>
 <p class="why">Nobody should type values one by one. Export the daily report from your weighbridge, collection vehicles or ward office as a CSV, upload it here, and GreenSort forecasts waste, identifies waste types with bin guidance, and groups cities — for the whole report at once.</p>
 <div class="uploadbtns">
 <a class="btn ghost" href="/api/template">Download report template</a>
@@ -772,17 +1246,18 @@ td{color:var(--text)}
 <footer>
 Built by Team GreenSort — Inchara (forecasting) · Gowri (classification) · Jeevan (clustering) · Nagendra (app &amp; integration)<br>
 Data: Waste Management and Recycling in Indian Cities (Kaggle) · 25,203 records · 130 cities · 2015–2026
+<div class="honesty"><b>About image upload:</b> the booklet's deliverable line mentions an image-upload application, but its Member 2 task and dataset section require classification from structured waste records and say “Do not use image datasets.” GreenSort therefore takes a photo as an audit attachment on each load record, while the segregation decision comes from the structured attributes. Image-based classification is future work — we make no image-AI claim.</div>
 </footer>
 <script>
 const $=id=>document.getElementById(id);
 let avgDaily=223.7;
-const chart=(id,type,d,color)=>{if(!window.Chart)return;new Chart($(id),{type,data:{labels:d.labels,datasets:[{data:d.values,backgroundColor:color,borderColor:color,fill:type==="line",tension:.35}]},options:{plugins:{legend:{display:false}},scales:{x:{ticks:{color:"#9db4a4"}},y:{ticks:{color:"#9db4a4"},grid:{color:"#223528"}}}}});};
+const chart=(id,type,d,color)=>{if(!window.Chart)return;new Chart($(id),{type,data:{labels:d.labels,datasets:[{data:d.values,backgroundColor:color,borderColor:color,fill:type==="line",tension:.35}]},options:{plugins:{legend:{display:false}},scales:{x:{ticks:{color:"#43584a"}},y:{ticks:{color:"#43584a"},grid:{color:"#d7e5d5"}}}}});};
 function loadSummary(){fetch("/api/summary").then(r=>r.json()).then(s=>{
  $("records").textContent=s.records.toLocaleString()+" records · "+s.cities+" cities";
  avgDaily=s.avg_daily_tons;
  $("kpiTons").textContent=s.avg_daily_tons;$("kpiRec").textContent=s.avg_recycling+"%";
  $("kpiSeg").textContent=s.avg_segregation+"%";$("kCities").textContent=s.cities;
- chart("cType","bar",s.by_type,"#3ddc84");chart("cYear","line",s.by_year,"#b8e62e");chart("cCity","bar",s.by_city,"#ffb020");
+ chart("cType","bar",s.by_type,"#1d9e4b");chart("cYear","line",s.by_year,"#4c7a00");chart("cCity","bar",s.by_city,"#d98a00");
  const names={forecast:"Forecast tool",classifier:"Classification tool",cluster:"City-group tool"};
  $("status").innerHTML=Object.entries(s.models_ready).map(([k,v])=>`<span class="pill ${v?"on":""}">${names[k]||k} ${v?"ready":"not loaded"}</span>`).join("");
  const m=s.metrics||{};
@@ -799,7 +1274,7 @@ async function init(){
   const me=await r.json(); currentRole=me.role;
   $("userChip").innerHTML=`Logged in as <b>${esc(me.name)}</b> · ${esc(me.role)}`;
   applyRole(me.role);
-  if(me.role!=="staff")loadSummary(); else $("records").textContent="Collection staff dashboard";
+  if(me.role!=="staff")loadSummary(); else $("records").textContent="Facility intake dashboard";
   loadHistory();
   if(me.role==="admin")loadUsers();
  }catch(e){window.location="/login";}
@@ -807,7 +1282,7 @@ async function init(){
 function applyRole(role){
  const hide=id=>{const el=$(id);if(el)el.classList.add("hidden");};
  if(role==="staff"){
-  ["overviewKpis","status","chartsTitle","chartsSub","chartsGrid","cardForecast","cardCluster"].forEach(hide);
+  ["planningTitle","planningSub","uploadSection","overviewKpis","status","chartsTitle","chartsSub","chartsGrid","cardForecast","cardCluster"].forEach(hide);
   $("cardClassify").classList.add("bigtool");
   $("toolsTitle").textContent="Sort a waste load";
   $("toolsSub").textContent="One load at a time: describe it, tap the green button, follow the bin guidance. For a full day's loads, upload the report above.";
@@ -889,7 +1364,103 @@ function downloadResults(){
  a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));
  a.download="greensort_results.csv"; a.click(); URL.revokeObjectURL(a.href);
 }
-init();
+
+let lastLoadRows=null,lastLoadColumns=[],loadCatChart=null;
+function compTotal(){let t=0;document.querySelectorAll(".compInput").forEach(i=>t+=+i.value||0);
+ $("compSum").textContent=`Total: ${Math.round(t)}%. It should be close to 100% — GreenSort scales it automatically if it is close.`;
+ $("compSum").style.color=(t>=70&&t<=130)?"var(--muted)":"#b3261e";}
+document.querySelectorAll(".compInput").forEach(i=>i.addEventListener("input",compTotal));compTotal();
+function renderLoadDecision(d){
+ const x=d.decision,riskClass="risk-"+x.landfill_risk.toLowerCase();
+ $("loadResult").innerHTML=`<b>${esc(x.category)}</b> <span class="plain">· purity ${x.purity_percent}% · route: <strong>${esc(x.route)}</strong></span><br>
+ <span class="plain">${esc(x.action)}</span><br>
+ <span class="plain">Recycling potential <strong>${x.recycling_potential_percent}%</strong> (about ${x.estimated_recyclable_kg} kg of this ${d.weight_kg} kg load) · Landfill risk <strong class="${riskClass}">${x.landfill_risk}</strong></span>
+ ${x.notes&&x.notes.length?`<br><span>${x.notes.map(esc).join(" ")}</span>`:""}
+ ${d.photo_url?`<img class="thumb" src="${esc(d.photo_url)}" alt="Photo of this waste load">`:""}`;
+}
+$("loadForm").addEventListener("submit",async e=>{
+ e.preventDefault();
+ const fd=new FormData();
+ fd.append("area",$("lArea").value);fd.append("source",$("lSource").value);
+ fd.append("vehicle_id",$("lVehicle").value);fd.append("weight_kg",$("lWeight").value);
+ ["Organic","Plastic","Paper","Glass","Metal","Other"].forEach(c=>fd.append("comp_"+c,$("comp"+c).value));
+ fd.append("moisture",$("lMoisture").value);fd.append("contamination",$("lContamination").value);
+ fd.append("hazardous",$("lHazardous").checked?"on":"");
+ if($("lPhoto").files.length)fd.append("photo",$("lPhoto").files[0]);
+ $("loadResult").textContent="Deciding where this load goes...";
+ try{const r=await fetch("/api/loads",{method:"POST",body:fd});
+  const d=await r.json().catch(()=>({error:"Something went wrong. Please try again."}));
+  if(!r.ok||d.error){$("loadResult").textContent=d.error||"Could not decide this load.";return;}
+  renderLoadDecision(d);loadFacility();
+ }catch(err){$("loadResult").textContent="Something went wrong — is the app still running?";}
+});
+function renderLoadsBatch(d){
+ lastLoadRows=d.rows||[];lastLoadColumns=d.columns||[];
+ const s=d.summary;
+ $("loadsStatus").innerHTML=`<span class="plain">Decided <b>${s.loads_processed} loads</b> from ${esc(d.filename)}${s.rows_with_errors?` · ${s.rows_with_errors} rows had errors and were skipped`:""}.</span>`;
+ const cards=[["Loads decided",s.loads_processed,"Every load got a category, route and action."],
+  ["Total weight",s.total_weight_kg+" kg","Received at the facility in this batch."],
+  ["Average purity",s.avg_purity_percent+"%","Higher purity means better segregation at source."],
+  ["Estimated recyclable",s.estimated_recyclable_kg+" kg","Can be recycled or composted instead of landfilled."],
+  ["High landfill risk",s.high_landfill_risk_count,"Re-sort these first to protect recycling."],
+  ["Hazardous loads",s.hazardous_count,"Authorised pickup only — never hand-sort."]];
+ $("loadsSummary").innerHTML=cards.map(c=>`<div class="sumcard"><small>${c[0]}</small><b>${c[1]}</b><p>${c[2]}</p></div>`).join("");
+ const cols=["Area","Source","Weight_KG","Predicted_Category","Purity_Percent","Route","Recycling_Potential_Percent","Landfill_Risk"].filter(c=>lastLoadColumns.includes(c));
+ $("loadsTable").innerHTML="<tr>"+cols.map(c=>`<th>${esc(c.replaceAll("_"," "))}</th>`).join("")+"</tr>"+
+  lastLoadRows.slice(0,50).map(row=>"<tr>"+cols.map(c=>`<td>${esc(row[c]??"")}</td>`).join("")+"</tr>").join("");
+ $("loadsTableWrap").classList.remove("hidden");
+ $("downloadLoadsBtn").classList.remove("hidden");
+ loadFacility();loadHistory();
+}
+async function handleLoadsResponse(r){
+ const d=await r.json().catch(()=>({error:"Something went wrong. Please try again."}));
+ if(!r.ok||d.error){$("loadsStatus").textContent=d.error||"Upload failed. Please try again.";return;}
+ renderLoadsBatch(d);
+}
+async function uploadLoads(){
+ const input=$("loadsFile");
+ if(!input.files.length){$("loadsStatus").textContent="Please choose a loads CSV first — or tap Try sample loads.";return;}
+ $("loadsStatus").textContent="Reading loads and deciding each one...";
+ const fd=new FormData();fd.append("loads",input.files[0]);
+ try{await handleLoadsResponse(await fetch("/api/loads/batch",{method:"POST",body:fd}));}
+ catch(e){$("loadsStatus").textContent="Something went wrong — is the app still running?";}
+}
+async function trySampleLoads(){
+ $("loadsStatus").textContent="Running the sample loads...";
+ try{await handleLoadsResponse(await fetch("/api/loads/sample",{method:"POST"}));}
+ catch(e){$("loadsStatus").textContent="Something went wrong — is the app still running?";}
+}
+function downloadLoadsResults(){
+ if(!lastLoadRows||!lastLoadRows.length)return;
+ const q=v=>`"${String(v??"").replaceAll('"','""')}"`;
+ const csv=[lastLoadColumns.map(q).join(",")].concat(lastLoadRows.map(row=>lastLoadColumns.map(c=>q(row[c])).join(","))).join("\n");
+ const a=document.createElement("a");
+ a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));
+ a.download="greensort_load_decisions.csv";a.click();URL.revokeObjectURL(a.href);
+}
+async function loadFacility(){
+ try{
+  const r=await fetch("/api/loads/summary");if(!r.ok)return;
+  const d=await r.json();
+  $("facLoads").textContent=d.loads_count;
+  $("facWeight").textContent=d.total_weight_kg+" kg";
+  $("facRecyclable").textContent=d.estimated_recyclable_kg+" kg";
+  $("facRisk").textContent=d.high_landfill_risk_count;
+  if(window.Chart&&d.loads_count){
+   const labels=Object.keys(d.category_counts),values=Object.values(d.category_counts);
+   if(loadCatChart)loadCatChart.destroy();
+   loadCatChart=new Chart($("cLoadCats"),{type:"bar",data:{labels,datasets:[{data:values,backgroundColor:"#1d9e4b"}]},
+    options:{plugins:{legend:{display:false}},scales:{x:{ticks:{color:"#43584a"}},y:{ticks:{color:"#43584a",stepSize:1},grid:{color:"#d7e5d5"}}}}});
+  }
+  if(d.recent_loads&&d.recent_loads.length){
+   $("recentLoads").innerHTML=d.recent_loads.map(l=>`<div class="recentload">
+    ${l.photo_url?`<img src="${esc(l.photo_url)}" alt="Load photo">`:""}
+    <div><strong>${esc(l.category)}</strong> · ${esc(l.weight_kg)} kg · ${esc(l.source||"")} ${l.area?"· "+esc(l.area):""}<br>
+    <span style="color:var(--muted);font-size:13px">Route: ${esc(l.route)} · Landfill risk: ${esc(l.landfill_risk)} · Recycling potential: ${esc(l.recycling_potential_percent??"-")}%</span></div></div>`).join("");
+  }
+ }catch(e){}
+}
+init();loadFacility();
 async function post(url,body,el,fmt){el.textContent="Working on it...";
  try{const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
  const d=await r.json();el.innerHTML=d.error?d.error:fmt(d);}catch(e){el.textContent="Something went wrong — is the app still running?";}}

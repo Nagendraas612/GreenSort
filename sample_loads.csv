@@ -1,0 +1,13 @@
+Area,Source,Vehicle_ID,Weight_KG,Organic,Plastic,Paper,Glass,Metal,Other,Moisture,Contamination,Hazardous
+Ward 12,Household,KA-09-1234,850,62,14,10,4,3,7,Medium,12,No
+Market Road,Commercial,KA-09-5678,1200,35,28,18,6,5,8,Low,20,No
+Ward 5,Household,KA-09-2210,640,70,10,8,3,2,7,High,18,No
+Hotel Street,Commercial,KA-09-9012,980,48,20,15,7,4,6,Medium,25,No
+Industrial Estate,Industrial,KA-09-3345,2100,8,22,12,10,38,10,Low,15,No
+Ward 18,Household,KA-09-7781,720,30,25,20,8,5,12,Medium,48,No
+College Campus,Institutional,KA-09-4456,540,25,30,32,4,3,6,Low,10,No
+Ward 3,Household,KA-09-1123,690,55,16,12,5,4,8,Medium,30,No
+Hospital Road,Institutional,KA-09-8890,430,40,18,14,6,4,18,Medium,22,Yes
+Ward 9,Household,KA-09-5567,810,66,12,9,4,3,6,High,14,No
+Bazaar Lane,Commercial,KA-09-6678,1350,42,24,16,8,5,5,Low,28,No
+Ward 21,Household,KA-09-9901,590,38,22,18,7,6,9,Medium,35,No
